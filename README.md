@@ -209,6 +209,25 @@ A range can be `"A2:A100"` or several, `"A2:A100 C2:C100"` (or with commas). Tex
 codepage is converted as the text of the cells. `Read()` does not keep the conditional formats of
 a file.
 
+### AutoFilter
+
+The filter buttons of Excel's Data - Filter, in the first row of the range; the rows below it are
+filtered.
+
+```harbour
+oSheet:AutoFilter( "A1:J1" )        // a header only (as OLE's Range( "A1:J1" ):AutoFilter()):
+                                    // down to the last row
+oSheet:AutoFilter( "A1:J100" )      // just these rows
+oSheet:AutoFilter( "A:J" )          // columns A..J, down to the last row
+oSheet:AutoFilter()                 // the whole used area from A1
+oSheet:AutoFilter( { 3, 1, 0, 10 } ) // { nRow1, nCol1, nRow2, nCol2 }, 0 = to the last
+oSheet:AutoFilter( .F. )            // no filter
+```
+
+One filter on a sheet, as in Excel: the last call counts. The last row and column are taken when
+the file is saved, so `AutoFilter()` may be called before the cells are filled. The file opens
+with the buttons and nothing filtered yet. `Read()` keeps the filter range of a file.
+
 ### Page setup, header and footer
 
 ```harbour

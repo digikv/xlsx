@@ -542,6 +542,11 @@ LOCAL cDate := DTOS( DATE() ), cTime := TIME(), cDateTime := LEFT( cDate, 4 )+'-
 			c += '	<definedName name="_xlnm.Print_Titles" localSheetId="'+HB_NTOS(i-1)+'">'+ ;
 			     XmlEsc( "'" + StrTran( ::ToUTF8( ::aWorkSheetNames[i] ), "'", "''" ) + "'!$1:$" + HB_NTOS( j ) )+'</definedName>'+chr(10)
 		ENDIF
+		// the range of AutoFilter(), as Excel saves it
+		IF ! Empty( ::aWorkSheetObjects[i]:AutoFilterRef() )
+			c += '	<definedName name="_xlnm._FilterDatabase" localSheetId="'+HB_NTOS(i-1)+'" hidden="1">'+ ;
+			     XmlEsc( "'" + StrTran( ::ToUTF8( ::aWorkSheetNames[i] ), "'", "''" ) + "'!" + ::aWorkSheetObjects[i]:AutoFilterRef( .T. ) )+'</definedName>'+chr(10)
+		ENDIF
 	NEXT I
 	IF ! Empty( c )
 		FWrite( handle, '<definedNames>'+chr(10)+c+'</definedNames>'+chr(10) )
@@ -848,6 +853,7 @@ DATA lFooter PROTECTED
 DATA aHeader PROTECTED
 DATA aFooter PROTECTED
 DATA aCond PROTECTED              // conditional formats: { cSqref, cRule (priority "%P%") }
+DATA aFilter PROTECTED            // AutoFilter: { nRow1, nCol1, nRow2, nCol2 } (0 = to the last), NIL = none
 METHOD New(cName)
 METHOD WriteWorksheet(n, cPath)
 METHOD Cell(uAddr, xValue, nStyle)
@@ -868,6 +874,8 @@ METHOD AutoFit( xFrom, xTo, nMaxWidth )
 METHOD Conditional( cRange, cOp, xValue1, xValue2, nStyle )
 METHOD ColorScale( cRange, cMinColor, cMaxColor, cMidColor )
 METHOD DataBar( cRange, cColor )
+METHOD AutoFilter( xRange )
+METHOD AutoFilterRef( lAbsolute )
 METHOD AddHeader( cLeft, cCenter, cRight )
 METHOD AddFooter( cLeft, cCenter, cRight )
 METHOD RowDetail( nRow, nHeight, nStyle, lHide )
@@ -1100,6 +1108,59 @@ ENDIF
 AAdd( ::aCond, { cSq, '<cfRule type="dataBar" priority="%P%"><dataBar><cfvo type="min"/><cfvo type="max"/>' + ;
 	'<color rgb="' + _ARGB( hb_defaultValue( cColor, "638EC6" ) ) + '"/></dataBar></cfRule>' } )
 RETURN Self
+
+// AutoFilter( "A1:J100" ): the filter buttons of Excel's Data - Filter in the first row of the
+// range, the rows below it are filtered. A header only, AutoFilter( "A1:J1" ) (as OLE's
+// Range( "A1:J1" ):AutoFilter()), or AutoFilter( "A:J" ): down to the last row; AutoFilter( "A3" ):
+// from A3 to the last row and column; AutoFilter(): the whole used area from A1; also
+// AutoFilter( { nRow1, nCol1, nRow2, nCol2 } ). One filter on a sheet, as in Excel: the last call
+// counts; AutoFilter( .F. ) takes it away. The last row and column are taken when the file is
+// saved, so it may be called before the cells are filled.
+METHOD AutoFilter( xRange ) CLASS WorkSheet
+LOCAL nR1 := 0, nC1 := 0, nR2 := 0, nC2 := 0, aP, n
+DO CASE
+CASE HB_ISLOGICAL( xRange ) .AND. ! xRange
+	::aFilter := NIL
+	RETURN Self
+CASE HB_ISARRAY( xRange )
+	IF LEN( xRange ) >= 2
+		nR1 := hb_defaultValue( xRange[ 1 ], 0 )
+		nC1 := hb_defaultValue( xRange[ 2 ], 0 )
+		nR2 := IIF( LEN( xRange ) >= 3, hb_defaultValue( xRange[ 3 ], 0 ), 0 )
+		nC2 := IIF( LEN( xRange ) >= 4, hb_defaultValue( xRange[ 4 ], 0 ), 0 )
+	ENDIF
+CASE HB_ISSTRING( xRange ) .AND. ! Empty( xRange )
+	aP := hb_ATokens( StrTran( Upper( AllTrim( xRange ) ), "$", "" ), ":" )
+	WORKSHEET_RC( aP[ 1 ], @nR1, @nC1 )
+	IF LEN( aP ) > 1
+		WORKSHEET_RC( aP[ 2 ], @nR2, @nC2 )
+	ENDIF
+ENDCASE
+nR1 := Max( nR1, 1 )
+nC1 := Max( nC1, 1 )
+IF nR2 > 0 .AND. nR2 < nR1
+	n := nR1 ; nR1 := nR2 ; nR2 := n
+ENDIF
+IF nC2 > 0 .AND. nC2 < nC1
+	n := nC1 ; nC1 := nC2 ; nC2 := n
+ENDIF
+IF nR2 == nR1                                   // a header only: the rows below it are filtered
+	nR2 := 0
+ENDIF
+::aFilter := { nR1, nC1, Max( nR2, 0 ), Max( nC2, 0 ) }
+RETURN Self
+
+// the range of AutoFilter() as "A1:J100" ("$A$1:$J$100" with lAbsolute), "" without a filter
+METHOD AutoFilterRef( lAbsolute ) CLASS WorkSheet
+LOCAL nR2, nC2, cD
+IF ::aFilter == NIL
+	RETURN ""
+ENDIF
+cD := IIF( HB_ISLOGICAL( lAbsolute ) .AND. lAbsolute, "$", "" )
+nR2 := IIF( ::aFilter[ 3 ] == 0, Max( ::nMaxRow, ::aFilter[ 1 ] ), ::aFilter[ 3 ] )
+nC2 := IIF( ::aFilter[ 4 ] == 0, Max( ::nMaxCol, ::aFilter[ 2 ] ), ::aFilter[ 4 ] )
+RETURN cD + ColumnIndexToColumnLetter( ::aFilter[ 2 ] ) + cD + HB_NTOS( ::aFilter[ 1 ] ) + ":" + ;
+       cD + ColumnIndexToColumnLetter( nC2 ) + cD + HB_NTOS( nR2 )
 
 // AutoFit( "A:J" ), AutoFit( "C" ), AutoFit( nFrom, nTo ), AutoFit(): the columns get the
 // width of their longest contents, as Excel's AutoFit. A file cannot ask Excel to do it, so
@@ -1495,6 +1556,9 @@ FOR i := 1 TO nRows
 	ENDIF
 NEXT
 FWrite( handle, '</sheetData>'+chr(10) )
+IF ::aFilter != NIL                             // after sheetData, before mergeCells
+	FWrite( handle, '<autoFilter ref="'+::AutoFilterRef()+'"/>'+chr(10) )
+ENDIF
 IF LEN( ::aMergeCells ) > 0
 	FWrite( handle, '<mergeCells>'+chr(10) )
 	FOR I:=1 TO LEN( ::aMergeCells )
@@ -1685,6 +1749,13 @@ LOCAL lIs := .F., lPh := .F., nDateSt, nTimeSt
          cR := hb_HGetDef( _XAttrs( cA ), "ref", "" )
          IF ! Empty( cR ) .AND. _AScanX( ::aMergeCells, cR ) == 0
             AAdd( ::aMergeCells, cR )
+         ENDIF
+      CASE cTag == "autoFilter"
+         IF nKind != 2
+            cR := hb_HGetDef( _XAttrs( cA ), "ref", "" )
+            IF ! Empty( cR )
+               ::AutoFilter( cR )
+            ENDIF
          ENDIF
       CASE cTag == "pageSetUpPr"
          ::fitToPage := _XBool( _XAttrs( cA ), "fitToPage" )
