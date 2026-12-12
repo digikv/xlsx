@@ -224,9 +224,32 @@ oSheet:AutoFilter( { 3, 1, 0, 10 } ) // { nRow1, nCol1, nRow2, nCol2 }, 0 = to t
 oSheet:AutoFilter( .F. )            // no filter
 ```
 
-One filter on a sheet, as in Excel: the last call counts. The last row and column are taken when
-the file is saved, so `AutoFilter()` may be called before the cells are filled. The file opens
-with the buttons and nothing filtered yet. `Read()` keeps the filter range of a file.
+One filter on a sheet, as in Excel: a call with a range alone starts a new one. The last row and
+column are taken when the file is saved, so `AutoFilter()` may be called before the cells are
+filled.
+
+The criteria, as OLE's `Range:AutoFilter( Field, Criteria1, Operator, Criteria2 )`, one call for
+each column; the range may be left out after it is set:
+
+```harbour
+oSheet:AutoFilter( "A1:D1", 2, "Filter Value" )      // OLE: oRange:AutoFilter( 2, "Filter Value" )
+oSheet:AutoFilter( , "C", ">1000" )                  // the field: the column in the range, or a letter
+oSheet:AutoFilter( , 3, ">=500", "and", "<=1200" )   // "and" (1) or "or" (2)
+oSheet:AutoFilter( , 1, "Beograd", "or", "Nis" )
+oSheet:AutoFilter( , 1, "Kra*" )                     // wildcards * ?, also "<>*grad"
+oSheet:AutoFilter( , 2, "=" )                        // blank cells; "<>" not blank
+oSheet:AutoFilter( , 4, { ">=", Date() - 30 } )      // { cOp, xValue }: a number, a date, a text
+oSheet:AutoFilter( , 4, "<05.12.2026" )              // a date in the format of SET DATE
+oSheet:AutoFilter( , 1, { "Beograd", "Nis", "" }, "values" )   // these values (7), "" the blanks
+oSheet:AutoFilter( , 3, 10, "top" )                  // the 10 largest; "bottom", "top%", "bottom%" (3-6)
+oSheet:AutoFilter( , 3 )                             // column 3 without a criterion
+```
+
+Excel does not filter a file when it opens it: it shows the rows as the file has them. So the
+rows that do not match are hidden when the file is saved, the way Excel would hide them; the
+texts are compared without regard to case, as in Excel. A formula without a value (written by
+`Formula()`) is not known before Excel calculates it, so its row stays shown. `Read()` keeps the
+filter of a file, with its criteria and hidden rows.
 
 ### Page setup, header and footer
 

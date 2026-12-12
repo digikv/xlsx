@@ -13,6 +13,7 @@
 #require "hbmzip"
 #include "simpleio.ch"
 #INCLUDE "hbclass.ch"
+#include "set.ch"
 
 
 REQUEST HB_CODEPAGE_UTF8EX
@@ -854,6 +855,7 @@ DATA aHeader PROTECTED
 DATA aFooter PROTECTED
 DATA aCond PROTECTED              // conditional formats: { cSqref, cRule (priority "%P%") }
 DATA aFilter PROTECTED            // AutoFilter: { nRow1, nCol1, nRow2, nCol2 } (0 = to the last), NIL = none
+DATA aFilterCols PROTECTED        // the criteria of AutoFilter(): a hash for each filtered column
 METHOD New(cName)
 METHOD WriteWorksheet(n, cPath)
 METHOD Cell(uAddr, xValue, nStyle)
@@ -874,8 +876,9 @@ METHOD AutoFit( xFrom, xTo, nMaxWidth )
 METHOD Conditional( cRange, cOp, xValue1, xValue2, nStyle )
 METHOD ColorScale( cRange, cMinColor, cMaxColor, cMidColor )
 METHOD DataBar( cRange, cColor )
-METHOD AutoFilter( xRange )
+METHOD AutoFilter( xRange, xField, xCriteria1, xOperator, xCriteria2 )
 METHOD AutoFilterRef( lAbsolute )
+METHOD FilterApply() PROTECTED
 METHOD AddHeader( cLeft, cCenter, cRight )
 METHOD AddFooter( cLeft, cCenter, cRight )
 METHOD RowDetail( nRow, nHeight, nStyle, lHide )
@@ -917,6 +920,7 @@ METHOD New(cName) CLASS WorkSheet
 ::aHeader := { "", "", "" }
 ::aFooter := { "", "", "" }
 ::aCond := {}
+::aFilterCols := {}
 Return Self
 
 
@@ -1113,42 +1117,124 @@ RETURN Self
 // range, the rows below it are filtered. A header only, AutoFilter( "A1:J1" ) (as OLE's
 // Range( "A1:J1" ):AutoFilter()), or AutoFilter( "A:J" ): down to the last row; AutoFilter( "A3" ):
 // from A3 to the last row and column; AutoFilter(): the whole used area from A1; also
-// AutoFilter( { nRow1, nCol1, nRow2, nCol2 } ). One filter on a sheet, as in Excel: the last call
-// counts; AutoFilter( .F. ) takes it away. The last row and column are taken when the file is
-// saved, so it may be called before the cells are filled.
-METHOD AutoFilter( xRange ) CLASS WorkSheet
-LOCAL nR1 := 0, nC1 := 0, nR2 := 0, nC2 := 0, aP, n
-DO CASE
-CASE HB_ISLOGICAL( xRange ) .AND. ! xRange
+// AutoFilter( { nRow1, nCol1, nRow2, nCol2 } ). One filter on a sheet, as in Excel: a call with
+// a range alone starts a new one; AutoFilter( .F. ) takes it away. The last row and column are
+// taken when the file is saved, so it may be called before the cells are filled.
+// The criteria, as OLE's Range:AutoFilter( Field, Criteria1, Operator, Criteria2 ), one call for
+// each column (the range may be NIL: the one set before):
+//   AutoFilter( "A1:D1", 2, "Kraljevo" )        column 2 of the range (or "B": the column B)
+//   AutoFilter( , 3, ">1000" )                  = <> > >= < <=, "Kra*" "*ovo" "?" wildcards,
+//   AutoFilter( , 3, ">=100", "and", "<500" )   "=" the blank cells, "<>" not blank;
+//   AutoFilter( , 1, "Beograd", "or", "Nis" )   operator "and" (1) or "or" (2)
+//   AutoFilter( , 4, { ">=", Date() - 30 } )    a number, a date, a text as { cOp, xValue }
+//   AutoFilter( , 1, { "Beograd", "Nis", "" }, "values" )   these values (7); "" the blanks
+//   AutoFilter( , 3, 10, "top" )                the 10 largest; "bottom", "top%", "bottom%" (3-6)
+//   AutoFilter( , 3 )                           column 3 without a criterion
+// The rows that do not match are hidden when the file is saved, as Excel would hide them.
+METHOD AutoFilter( xRange, xField, xCriteria1, xOperator, xCriteria2 ) CLASS WorkSheet
+LOCAL nR1 := 0, nC1 := 0, nR2 := 0, nC2 := 0, aP, n, h
+IF HB_ISLOGICAL( xRange ) .AND. ! xRange
 	::aFilter := NIL
+	::aFilterCols := {}
 	RETURN Self
-CASE HB_ISARRAY( xRange )
-	IF LEN( xRange ) >= 2
-		nR1 := hb_defaultValue( xRange[ 1 ], 0 )
-		nC1 := hb_defaultValue( xRange[ 2 ], 0 )
-		nR2 := IIF( LEN( xRange ) >= 3, hb_defaultValue( xRange[ 3 ], 0 ), 0 )
-		nC2 := IIF( LEN( xRange ) >= 4, hb_defaultValue( xRange[ 4 ], 0 ), 0 )
+ENDIF
+IF ! HB_ISNIL( xRange ) .OR. ::aFilter == NIL
+	DO CASE
+	CASE HB_ISARRAY( xRange )
+		IF LEN( xRange ) >= 2
+			nR1 := hb_defaultValue( xRange[ 1 ], 0 )
+			nC1 := hb_defaultValue( xRange[ 2 ], 0 )
+			nR2 := IIF( LEN( xRange ) >= 3, hb_defaultValue( xRange[ 3 ], 0 ), 0 )
+			nC2 := IIF( LEN( xRange ) >= 4, hb_defaultValue( xRange[ 4 ], 0 ), 0 )
+		ENDIF
+	CASE HB_ISSTRING( xRange ) .AND. ! Empty( xRange )
+		aP := hb_ATokens( StrTran( Upper( AllTrim( xRange ) ), "$", "" ), ":" )
+		WORKSHEET_RC( aP[ 1 ], @nR1, @nC1 )
+		IF LEN( aP ) > 1
+			WORKSHEET_RC( aP[ 2 ], @nR2, @nC2 )
+		ENDIF
+	ENDCASE
+	nR1 := Max( nR1, 1 )
+	nC1 := Max( nC1, 1 )
+	IF nR2 > 0 .AND. nR2 < nR1
+		n := nR1 ; nR1 := nR2 ; nR2 := n
 	ENDIF
-CASE HB_ISSTRING( xRange ) .AND. ! Empty( xRange )
-	aP := hb_ATokens( StrTran( Upper( AllTrim( xRange ) ), "$", "" ), ":" )
-	WORKSHEET_RC( aP[ 1 ], @nR1, @nC1 )
-	IF LEN( aP ) > 1
-		WORKSHEET_RC( aP[ 2 ], @nR2, @nC2 )
+	IF nC2 > 0 .AND. nC2 < nC1
+		n := nC1 ; nC1 := nC2 ; nC2 := n
 	ENDIF
-ENDCASE
-nR1 := Max( nR1, 1 )
-nC1 := Max( nC1, 1 )
-IF nR2 > 0 .AND. nR2 < nR1
-	n := nR1 ; nR1 := nR2 ; nR2 := n
+	IF nR2 == nR1                               // a header only: the rows below it are filtered
+		nR2 := 0
+	ENDIF
+	::aFilter := { nR1, nC1, Max( nR2, 0 ), Max( nC2, 0 ) }
+	IF HB_ISNIL( xField )
+		::aFilterCols := {}
+	ENDIF
 ENDIF
-IF nC2 > 0 .AND. nC2 < nC1
-	n := nC1 ; nC1 := nC2 ; nC2 := n
+IF ! HB_ISNIL( xField )
+	n := IIF( HB_ISSTRING( xField ), _ColNum( xField ) - ::aFilter[ 2 ] + 1, xField )
+	IF HB_ISNUMERIC( n ) .AND. n >= 1
+		n := Int( n )
+		FOR EACH h IN ::aFilterCols DESCEND     // one criterion for a column: the last one
+			IF h[ "field" ] == n
+				hb_ADel( ::aFilterCols, h:__enumIndex(), .T. )
+			ENDIF
+		NEXT
+		IF ( h := _AfCriteria( ::oParent, xCriteria1, xOperator, xCriteria2 ) ) != NIL
+			h[ "field" ] := n
+			AAdd( ::aFilterCols, h )
+		ENDIF
+	ENDIF
 ENDIF
-IF nR2 == nR1                                   // a header only: the rows below it are filtered
-	nR2 := 0
-ENDIF
-::aFilter := { nR1, nC1, Max( nR2, 0 ), Max( nC2, 0 ) }
 RETURN Self
+
+// the criteria of AutoFilter() when the file is saved: { hHiddenRows, cXml of <filterColumn>s }
+METHOD FilterApply() CLASS WorkSheet
+LOCAL hHide := { => }, cXml := "", nR1, nC1, nR2, nC2, h, nCol, nRow, x, aV, nT, cCdp, lExact
+IF ::aFilter == NIL .OR. Empty( ::aFilterCols )
+	RETURN { hHide, "" }
+ENDIF
+nR1 := ::aFilter[ 1 ]
+nC1 := ::aFilter[ 2 ]
+nR2 := Min( IIF( ::aFilter[ 3 ] == 0, ::nMaxRow, ::aFilter[ 3 ] ), LEN( ::aData ) )
+nC2 := IIF( ::aFilter[ 4 ] == 0, Max( ::nMaxCol, nC1 ), ::aFilter[ 4 ] )
+cCdp := hb_cdpSelect( "UTF8EX" )                // the texts are UTF-8: Lower() of national letters
+lExact := Set( _SET_EXACT, .T. )
+FOR EACH h IN ASort( AClone( ::aFilterCols ),,, {| a, b | a[ "field" ] < b[ "field" ] } )
+	nCol := nC1 + h[ "field" ] - 1
+	IF nCol > nC2                               // outside the range
+		LOOP
+	ENDIF
+	IF h[ "kind" ] == "xml"                     // from a file (Read()): as it was, its rows hidden there
+		cXml += '<filterColumn colId="' + HB_NTOS( h[ "field" ] - 1 ) + '">' + h[ "xml" ] + '</filterColumn>'
+		LOOP
+	ENDIF
+	nT := NIL
+	IF h[ "kind" ] == "top"                     // the value of the n-th largest / smallest
+		aV := {}
+		FOR nRow := nR1 + 1 TO nR2
+			IF ( x := _AfNum( _AfCell( ::aData, nRow, nCol ) ) ) != NIL
+				AAdd( aV, x )
+			ENDIF
+		NEXT
+		IF LEN( aV ) > 0
+			ASort( aV,,, IIF( h[ "top" ], {| a, b | a > b }, {| a, b | a < b } ) )
+			nT := aV[ Min( LEN( aV ), IIF( h[ "pct" ], Max( 1, Int( LEN( aV ) * h[ "n" ] / 100 ) ), h[ "n" ] ) ) ]
+		ENDIF
+	ENDIF
+	FOR nRow := nR1 + 1 TO nR2
+		x := _AfCell( ::aData, nRow, nCol )
+		IF HB_ISARRAY( x )                      // a formula without its value: not known, shown
+			LOOP
+		ENDIF
+		IF ! _AfMatch( h, x, nT )
+			hHide[ nRow ] := .T.
+		ENDIF
+	NEXT
+	cXml += '<filterColumn colId="' + HB_NTOS( h[ "field" ] - 1 ) + '">' + _AfXml( h, nT ) + '</filterColumn>'
+NEXT
+Set( _SET_EXACT, lExact )
+hb_cdpSelect( cCdp )
+RETURN { hHide, cXml }
 
 // the range of AutoFilter() as "A1:J100" ("$A$1:$J$100" with lAbsolute), "" without a filter
 METHOD AutoFilterRef( lAbsolute ) CLASS WorkSheet
@@ -1438,12 +1524,13 @@ Return ::aData[nRow,nCol]
 
 METHOD WriteWorksheet(n, cPath) CLASS WorkSheet
 LOCAL i, j, c, x, handle, cS, cSA, cLastStyle, cRowAttr, cCells, nIdx, aRow, aSty, aDet, nRows
-LOCAL hW, aK, nFrom, nTo, nW, a
+LOCAL hW, aK, nFrom, nTo, nW, a, aFlt
 LOCAL nl := chr(10)
+aFlt := ::FilterApply()                         // the rows hidden by the criteria of AutoFilter()
 handle := FCreate( cPath+"sheet"+HB_NTOS(n)+".xml" )
 FWrite( handle, '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+nl )
 FWrite( handle, '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="x14ac xr xr2 xr3" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision" xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2" xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3" xr:uid="{00000000-0001-0000-0000-000000000000}">'+nl )
-FWrite( handle, '<sheetPr><pageSetUpPr fitToPage="'+iif(::fitToPage,"1","0")+'"/></sheetPr>'+nl )
+FWrite( handle, '<sheetPr'+IIF( Empty( aFlt[2] ), '', ' filterMode="1"' )+'><pageSetUpPr fitToPage="'+iif(::fitToPage,"1","0")+'"/></sheetPr>'+nl )
 // ColumnIndexToColumnLetter: ranije CHR() pa je kolona posle Z davala "["
 FWrite( handle, '<dimension ref="A1'+IIF( ::nMaxRow > 0 .AND. ::nMaxCol > 0, ':'+ColumnIndexToColumnLetter(::nMaxCol)+HB_NTOS(::nMaxRow), '' )+'"/>'+nl )
 FWrite( handle, '<sheetFormatPr defaultRowHeight="15"/>'+nl )
@@ -1497,6 +1584,9 @@ FOR i := 1 TO nRows
 		IF aDet[ 2 ] > 0
 			cRowAttr += ' s="'+HB_NTOS( aDet[ 2 ] )+'" customFormat="1"'
 		ENDIF
+	ENDIF
+	IF hb_HHasKey( aFlt[ 1 ], i ) .AND. !( ' hidden="1"' $ cRowAttr )
+		cRowAttr += ' hidden="1"'
 	ENDIF
 	cCells := ""
 	cLastStyle := ""
@@ -1557,7 +1647,7 @@ FOR i := 1 TO nRows
 NEXT
 FWrite( handle, '</sheetData>'+chr(10) )
 IF ::aFilter != NIL                             // after sheetData, before mergeCells
-	FWrite( handle, '<autoFilter ref="'+::AutoFilterRef()+'"/>'+chr(10) )
+	FWrite( handle, '<autoFilter ref="'+::AutoFilterRef()+'"'+IIF( Empty( aFlt[2] ), '/>', '>'+aFlt[2]+'</autoFilter>' )+chr(10) )
 ENDIF
 IF LEN( ::aMergeCells ) > 0
 	FWrite( handle, '<mergeCells>'+chr(10) )
@@ -1619,6 +1709,7 @@ METHOD ReadWorkSheet( cFileName, aSST, aKinds, aXfMap ) CLASS WorkSheet
 LOCAL cTok, cA, cTag, nKind, cText, h, a, oWB := ::oParent
 LOCAL nRow := 0, nCol := 0, nR, nXf := 1, nSt := 0, nRSt, cR, cType := "", cV, cF, cIs, xVal, i
 LOCAL lIs := .F., lPh := .F., nDateSt, nTimeSt
+LOCAL nFlt := 0, cFlt := "", lExt := .F.
    IF ! HB_ISARRAY( aSST )
       aSST := oWB:aSharedStrings
    ENDIF
@@ -1630,6 +1721,20 @@ LOCAL lIs := .F., lPh := .F., nDateSt, nTimeSt
    ENDIF
    FOR EACH cTok IN _XTokens( cFileName )
       cA := _XTok( cTok, @cTag, @nKind, @cText )
+      IF nFlt > 0                              // in <filterColumn>: kept as it is, without extLst
+         DO CASE
+         CASE cTag == "filterColumn" .AND. nKind == 2
+            IF ::aFilter != NIL
+               AAdd( ::aFilterCols, { "field" => nFlt, "kind" => "xml", "xml" => cFlt } )
+            ENDIF
+            nFlt := 0
+         CASE cTag == "extLst"
+            lExt := ( nKind == 1 )
+         CASE ! lExt
+            cFlt += "<" + cTok
+         ENDCASE
+         LOOP
+      ENDIF
       DO CASE
       CASE nKind == 0
       CASE cTag == "v"
@@ -1756,6 +1861,12 @@ LOCAL lIs := .F., lPh := .F., nDateSt, nTimeSt
             IF ! Empty( cR )
                ::AutoFilter( cR )
             ENDIF
+         ENDIF
+      CASE cTag == "filterColumn"
+         IF nKind == 1
+            nFlt := Val( hb_HGetDef( _XAttrs( cA ), "colId", "0" ) ) + 1
+            cFlt := ""
+            lExt := .F.
          ENDIF
       CASE cTag == "pageSetUpPr"
          ::fitToPage := _XBool( _XAttrs( cA ), "fitToPage" )
@@ -2822,6 +2933,251 @@ RETURN IIF( lD, IIF( lT, 2, 1 ), IIF( lT, 3, 0 ) )
 //------------------------------------------------------------- Conditional() helpers
 
 // "a1:b5, $D$1:$D$5" -> "A1:B5 D1:D5" (sqref)
+// a criterion of AutoFilter() as a hash: "kind" custom (items { cOperator, xValue }, "and"),
+// values (items, "blank"), top ("n", "top", "pct"); NIL without a criterion
+STATIC FUNCTION _AfCriteria( oWB, x1, xOp, x2 )
+LOCAL h := { "kind" => "custom", "items" => {}, "and" => .T., "blank" => .F. }, cOp, x, a, l
+IF HB_ISNUMERIC( xOp )
+	cOp := IIF( xOp >= 1 .AND. xOp <= 7, { "and", "or", "top", "bottom", "top%", "bottom%", "values" }[ Int( xOp ) ], "and" )
+ELSE
+	cOp := Lower( AllTrim( hb_defaultValue( xOp, "and" ) ) )
+ENDIF
+DO CASE
+CASE HB_ISNIL( x1 )
+	RETURN NIL
+CASE cOp == "top" .OR. cOp == "bottom" .OR. cOp == "top%" .OR. cOp == "bottom%"
+	x := IIF( HB_ISNUMERIC( x1 ), x1, IIF( HB_ISSTRING( x1 ), Val( x1 ), 10 ) )
+	h[ "kind" ] := "top"
+	h[ "top" ]  := ( Left( cOp, 1 ) == "t" )
+	h[ "pct" ]  := ( "%" $ cOp )
+	h[ "n" ]    := Min( Max( Int( x ), 1 ), IIF( h[ "pct" ], 100, 500 ) )
+CASE cOp == "values" .OR. ( HB_ISARRAY( x1 ) .AND. ! _AfIsPair( x1 ) )
+	h[ "kind" ] := "values"
+	FOR EACH x IN IIF( HB_ISARRAY( x1 ), x1, { x1 } )
+		DO CASE
+		CASE HB_ISNIL( x ) .OR. ( HB_ISSTRING( x ) .AND. Empty( x ) )
+			h[ "blank" ] := .T.
+		CASE HB_ISSTRING( x )
+			AAdd( h[ "items" ], oWB:ToUTF8( x ) )
+		CASE HB_ISNUMERIC( x ) .OR. HB_ISDATE( x ) .OR. HB_ISDATETIME( x ) .OR. HB_ISLOGICAL( x )
+			AAdd( h[ "items" ], x )
+		ENDCASE
+	NEXT
+OTHERWISE
+	h[ "and" ] := !( cOp == "or" )
+	AAdd( h[ "items" ], _AfItem( oWB, x1 ) )
+	IF ! HB_ISNIL( x2 )
+		AAdd( h[ "items" ], _AfItem( oWB, x2 ) )
+	ENDIF
+	// texts equal to one value, or to values with "or", as Excel saves them: a list of values
+	l := LEN( h[ "items" ] ) == 1 .OR. ! h[ "and" ]
+	FOR EACH a IN h[ "items" ]
+		l := l .AND. a[ 1 ] == "equal" .AND. HB_ISSTRING( a[ 2 ] ) .AND. !( "*" $ a[ 2 ] ) .AND. !( "?" $ a[ 2 ] ) .AND. !( "~" $ a[ 2 ] )
+	NEXT
+	IF l
+		a := h[ "items" ]
+		h[ "kind" ]  := "values"
+		h[ "items" ] := {}
+		FOR EACH x IN a
+			IF Empty( x[ 2 ] )
+				h[ "blank" ] := .T.
+			ELSE
+				AAdd( h[ "items" ], x[ 2 ] )
+			ENDIF
+		NEXT
+	ENDIF
+ENDCASE
+RETURN h
+
+// { cOp, xValue } of AutoFilter(): one of = <> > >= < <=
+STATIC FUNCTION _AfIsPair( a )
+RETURN LEN( a ) == 2 .AND. HB_ISSTRING( a[ 1 ] ) .AND. ;
+       AScan( { "=", "==", "<>", "!=", ">", ">=", "<", "<=" }, {| c | c == AllTrim( a[ 1 ] ) } ) > 0
+
+STATIC FUNCTION _AfOp( c )
+SWITCH AllTrim( c )
+CASE "<>" ; CASE "!=" ; RETURN "notEqual"
+CASE ">"  ; RETURN "greaterThan"
+CASE ">=" ; RETURN "greaterThanOrEqual"
+CASE "<"  ; RETURN "lessThan"
+CASE "<=" ; RETURN "lessThanOrEqual"
+ENDSWITCH
+RETURN "equal"
+
+// ">1000" -> { "greaterThan", 1000 }, "Kra*" -> { "equal", "Kra*" }, "=" -> { "equal", "" },
+// { ">=", dDate } -> { "greaterThanOrEqual", dDate }; a number or a date in the text is one
+STATIC FUNCTION _AfItem( oWB, x )
+LOCAL cOp := "=", c, d
+IF HB_ISARRAY( x )
+	IF _AfIsPair( x )
+		RETURN { _AfOp( x[ 1 ] ), IIF( HB_ISSTRING( x[ 2 ] ), oWB:ToUTF8( x[ 2 ] ), x[ 2 ] ) }
+	ENDIF
+	RETURN { "equal", "" }
+ENDIF
+IF ! HB_ISSTRING( x )
+	RETURN { "equal", x }
+ENDIF
+x := oWB:ToUTF8( x )
+FOR EACH c IN { "<>", ">=", "<=", "=", ">", "<" }
+	IF Left( x, Len( c ) ) == c
+		cOp := c
+		x := SubStr( x, Len( c ) + 1 )
+		EXIT
+	ENDIF
+NEXT
+c := AllTrim( x )
+DO CASE
+CASE Empty( c )
+	x := ""
+CASE hb_RegExLike( "-?[0-9]+([.][0-9]+)?", c )
+	x := Val( c )
+CASE hb_RegExLike( "[0-9]{1,4}[./-][0-9]{1,2}[./-][0-9]{1,4}[.]?", c ) .AND. ! Empty( d := CToD( c ) )
+	x := d
+ENDCASE
+RETURN { _AfOp( cOp ), x }
+
+// the value of a cell for the filter: NIL blank, { } a formula without its value
+STATIC FUNCTION _AfCell( aData, nRow, nCol )
+LOCAL x := IIF( nRow <= LEN( aData ) .AND. nCol <= LEN( aData[ nRow ] ), aData[ nRow, nCol ], NIL )
+DO CASE
+CASE HB_ISARRAY( x )
+	RETURN IIF( LEN( x ) >= 2 .AND. x[ 2 ] != NIL, x[ 2 ], {} )
+CASE HB_ISSTRING( x ) .AND. ( x == Chr( 0 ) .OR. x == "" )
+	RETURN NIL
+ENDCASE
+RETURN x
+
+// a number or a date as a number (a date: its serial number, as Excel compares them), else NIL
+STATIC FUNCTION _AfNum( x )
+DO CASE
+CASE HB_ISNUMERIC( x )
+	RETURN x
+CASE ( HB_ISDATE( x ) .OR. HB_ISDATETIME( x ) ) .AND. ! Empty( x )
+	RETURN Val( _DateToSerial( x ) )
+ENDCASE
+RETURN NIL
+
+STATIC FUNCTION _AfStr( x )
+DO CASE
+CASE HB_ISSTRING( x )
+	RETURN x
+CASE HB_ISLOGICAL( x )
+	RETURN IIF( x, "TRUE", "FALSE" )
+CASE HB_ISNUMERIC( x )
+	RETURN HB_NTOS( x )
+ENDCASE
+RETURN ""
+
+// does the cell pass the criterion (texts without regard to case, as in Excel)
+STATIC FUNCTION _AfMatch( h, x, nT )
+LOCAL a, l, n
+DO CASE
+CASE h[ "kind" ] == "top"
+	n := _AfNum( x )
+	RETURN n != NIL .AND. nT != NIL .AND. IIF( h[ "top" ], n >= nT, n <= nT )
+CASE h[ "kind" ] == "values"
+	IF x == NIL
+		RETURN h[ "blank" ]
+	ENDIF
+	FOR EACH a IN h[ "items" ]
+		IF ( n := _AfNum( a ) ) != NIL
+			IF _AfNum( x ) != NIL .AND. _AfNum( x ) == n
+				RETURN .T.
+			ENDIF
+		ELSEIF Lower( _AfStr( x ) ) == Lower( _AfStr( a ) )
+			RETURN .T.
+		ENDIF
+	NEXT
+	RETURN .F.
+ENDCASE
+FOR EACH a IN h[ "items" ]
+	l := _AfCmp( x, a[ 1 ], a[ 2 ] )
+	IF h[ "and" ] .AND. ! l
+		RETURN .F.
+	ELSEIF ! h[ "and" ] .AND. l
+		RETURN .T.
+	ENDIF
+NEXT
+RETURN h[ "and" ]
+
+STATIC FUNCTION _AfCmp( x, cOp, v )
+LOCAL n, m, c, l
+IF HB_ISSTRING( v ) .AND. Empty( v )            // "=" the blank cells, "<>" the cells not blank
+	RETURN IIF( cOp == "equal", x == NIL, IIF( cOp == "notEqual", x != NIL, .F. ) )
+ENDIF
+IF x == NIL
+	RETURN cOp == "notEqual"
+ENDIF
+IF ( n := _AfNum( v ) ) != NIL
+	IF ( m := _AfNum( x ) ) == NIL              // a text is not compared with a number
+		RETURN cOp == "notEqual"
+	ENDIF
+	RETURN _AfOpCmp( m, n, cOp )
+ENDIF
+c := Lower( _AfStr( x ) )
+v := Lower( _AfStr( v ) )
+IF cOp == "equal" .OR. cOp == "notEqual"
+	l := IIF( "*" $ v .OR. "?" $ v .OR. "~" $ v, hb_RegExLike( _AfWild( v ), c ), c == v )
+	RETURN IIF( cOp == "equal", l, ! l )
+ENDIF
+RETURN HB_ISSTRING( x ) .AND. _AfOpCmp( c, v, cOp )
+
+STATIC FUNCTION _AfOpCmp( a, b, cOp )
+SWITCH cOp
+CASE "equal"              ; RETURN a == b
+CASE "notEqual"           ; RETURN !( a == b )
+CASE "greaterThan"        ; RETURN a > b
+CASE "greaterThanOrEqual" ; RETURN a >= b
+CASE "lessThan"           ; RETURN a < b
+CASE "lessThanOrEqual"    ; RETURN a <= b
+ENDSWITCH
+RETURN .F.
+
+// Excel's * ? and ~ (~* ~? ~~: the sign itself) as a regular expression
+STATIC FUNCTION _AfWild( c )
+LOCAL cRe := "", i := 0, ch
+DO WHILE ++i <= Len( c )
+	ch := SubStr( c, i, 1 )
+	DO CASE
+	CASE ch == "~" .AND. i < Len( c )
+		ch := SubStr( c, ++i, 1 )
+		cRe += IIF( ch $ "\^$.|?*+()[]{}", "\", "" ) + ch
+	CASE ch == "*"
+		cRe += ".*"
+	CASE ch == "?"
+		cRe += "."
+	OTHERWISE
+		cRe += IIF( ch $ "\^$.|?*+()[]{}", "\", "" ) + ch
+	ENDCASE
+ENDDO
+RETURN "(?s)" + cRe
+
+// a criterion as the contents of <filterColumn>
+STATIC FUNCTION _AfXml( h, nT )
+LOCAL c := "", cD := "", a, d
+DO CASE
+CASE h[ "kind" ] == "top"
+	RETURN '<top10' + IIF( h[ "top" ], '', ' top="0"' ) + IIF( h[ "pct" ], ' percent="1"', '' ) + ;
+	       ' val="' + HB_NTOS( h[ "n" ] ) + '"' + IIF( nT == NIL, '', ' filterVal="' + HB_NTOS( nT ) + '"' ) + '/>'
+CASE h[ "kind" ] == "values"
+	FOR EACH a IN h[ "items" ]
+		IF HB_ISDATE( a ) .OR. HB_ISDATETIME( a )
+			d := IIF( HB_ISDATETIME( a ), hb_TToD( a ), a )
+			cD += '<dateGroupItem year="' + HB_NTOS( Year( d ) ) + '" month="' + HB_NTOS( Month( d ) ) + ;
+			      '" day="' + HB_NTOS( Day( d ) ) + '" dateTimeGrouping="day"/>'
+		ELSE
+			c += '<filter val="' + XmlEsc( _AfStr( a ) ) + '"/>'
+		ENDIF
+	NEXT
+	RETURN '<filters' + IIF( h[ "blank" ], ' blank="1"', '' ) + IIF( Empty( c + cD ), '/>', '>' + c + cD + '</filters>' )
+ENDCASE
+FOR EACH a IN h[ "items" ]
+	c += '<customFilter' + IIF( a[ 1 ] == "equal", '', ' operator="' + a[ 1 ] + '"' ) + ' val="' + ;
+	     IIF( HB_ISSTRING( a[ 2 ] ) .AND. Empty( a[ 2 ] ), ' ', ;
+	     IIF( _AfNum( a[ 2 ] ) != NIL, HB_NTOS( _AfNum( a[ 2 ] ) ), XmlEsc( _AfStr( a[ 2 ] ) ) ) ) + '"/>'
+NEXT
+RETURN '<customFilters' + IIF( h[ "and" ] .AND. LEN( h[ "items" ] ) > 1, ' and="1"', '' ) + '>' + c + '</customFilters>'
+
 STATIC FUNCTION _CfRange( c )
 LOCAL a := {}, x
 IF ! HB_ISSTRING( c )
