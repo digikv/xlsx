@@ -60,6 +60,7 @@ DATA lFormulaPrefix INIT .F.       // .T. = staro ponasanje: Cell() sa "=..." je
 DATA cError INIT ""                // opis greske posle neuspelog Save()
 DATA lReadDates INIT .T.          // Read(): celija sa formatom datuma -> Date (datum+vreme -> DateTime)
 DATA lDate1904 INIT .F.           // Read(): fajl koristi 1904 sistem datuma (Excel za Mac)
+DATA nActiveSheet INIT 1          // aktivni sheet (1, 2, ...): Read() ga cita, Save() ga upisuje (Excel otvara fajl na njemu)
 METHOD NewFont( cFont, nFontSize, lBold, lItalic, lUnderline, lStrike, cRGB )
 METHOD NewFillPattern( nFillPattern, cFG, cBG )
 METHOD NewBorder( nTL, nTR, nTT, nTB, nTD, cCL, cCR, cCT, cCB, cCD  )
@@ -85,8 +86,9 @@ ENDCLASS
 // za fajlove u kojima su sheet-ovi brisani ili premestani).
 METHOD Read( cName ) CLASS WorkBook
 LOCAL cXL, cTok, cA, cTag, nKind, cText, cCur := "", lPh := .F., h, cTarget, cFile
-LOCAL aSST := {}, aKinds, aXfMap, hRels := { => }, aSheets := {}
+LOCAL aSST := {}, aKinds, aXfMap, hRels := { => }, aSheets := {}, lView := .F.
    ::cError := ""
+   ::nActiveSheet := 1
    IF ! HB_ISSTRING( cName ) .OR. ! hb_FileExists( cName )
       ::cError := "Fajl ne postoji: " + hb_CStr( cName )
       RETURN .F.
@@ -116,6 +118,10 @@ LOCAL aSST := {}, aKinds, aXfMap, hRels := { => }, aSheets := {}
       IF cTag == "workbookPr" .AND. nKind != 2
          cText := Lower( _HAttr( _XAttrs( cA ), "date1904" ) )
          ::lDate1904 := ( cText == "1" .OR. cText == "true" )
+      ELSEIF cTag == "workbookView" .AND. nKind != 2 .AND. ! lView
+         // aktivni sheet: activeTab broji od 0, bez njega je aktivan prvi
+         ::nActiveSheet := Val( _HAttr( _XAttrs( cA ), "activeTab" ) ) + 1
+         lView := .T.
       ELSEIF cTag == "sheet" .AND. nKind != 2
          AAdd( aSheets, _XAttrs( cA ) )
       ENDIF
@@ -171,6 +177,9 @@ LOCAL aSST := {}, aKinds, aXfMap, hRels := { => }, aSheets := {}
       ENDIF
       ::WorkSheet( _HAttr( h, "name" ) ):ReadWorkSheet( cFile, aSST, aKinds, aXfMap )
    NEXT
+   IF ::nActiveSheet < 1 .OR. ::nActiveSheet > LEN( aSheets )
+      ::nActiveSheet := 1
+   ENDIF
    hb_DirRemoveAll( ::cTempDir )
 RETURN .T.
 
@@ -196,6 +205,10 @@ RETURN ::nDrawings
 METHOD AddChartId() CLASS WorkBook
 ::nCharts := ::nCharts + 1
 RETURN ::nCharts
+
+// WorkBook:nActiveSheet sveden na postojeci sheet (1 kad je van opsega)
+STATIC FUNCTION _ActiveSheet( n, nSheets )
+RETURN IIF( HB_ISNUMERIC( n ) .AND. Int( n ) >= 1 .AND. Int( n ) <= nSheets, Int( n ), 1 )
 
 // postojeci sheet po imenu ili rednom broju (1, 2, ...), inace NIL
 // (za razliku od WorkSheet() ne pravi novi)
@@ -523,7 +536,9 @@ LOCAL cDate := DTOS( DATE() ), cTime := TIME(), cDateTime := LEFT( cDate, 4 )+'-
 	// (ranije je ovde u svaki fajl upisivana putanja C:\Dropbox\XLSX\ - x15ac:absPath)
 	FWrite( handle, '<xr:revisionPtr revIDLastSave="0" documentId="8_{063AD3CC-BC4D-49E0-9FE7-D121456950CA}" xr6:coauthVersionLast="47" xr6:coauthVersionMax="47" xr10:uidLastSave="{00000000-0000-0000-0000-000000000000}"/>'+chr(10) )
 	FWrite( handle, '<bookViews>'+chr(10) )
-	FWrite( handle, '<workbookView xWindow="-108" yWindow="-108" windowWidth="23256" windowHeight="12456" xr2:uid="{00000000-000D-0000-FFFF-FFFF00000000}"/>'+chr(10) )
+	FWrite( handle, '<workbookView xWindow="-108" yWindow="-108" windowWidth="23256" windowHeight="12456"'+;
+	   IIF( _ActiveSheet( ::nActiveSheet, LEN( ::aWorkSheetNames ) ) > 1, ' activeTab="'+HB_NTOS( _ActiveSheet( ::nActiveSheet, LEN( ::aWorkSheetNames ) ) - 1 )+'"', '' )+;
+	   ' xr2:uid="{00000000-000D-0000-FFFF-FFFF00000000}"/>'+chr(10) )
 	FWrite( handle, '</bookViews>'+chr(10) )
 	FWrite( handle, '<sheets>'+chr(10) )
 	FOR I:=1 TO LEN( ::aWorkSheetNames )
@@ -679,7 +694,7 @@ LOCAL cDate := DTOS( DATE() ), cTime := TIME(), cDateTime := LEFT( cDate, 4 )+'-
 	FClose( handle )         
    // -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 	FOR I:=1 TO LEN( ::aWorkSheetNames )
-		::aWorkSheetObjects[i]:WriteWorksheet(i, ::cTempDir+cSep+"xl"+cSep+"worksheets"+cSep)
+		::aWorkSheetObjects[i]:WriteWorksheet(i, ::cTempDir+cSep+"xl"+cSep+"worksheets"+cSep, i == _ActiveSheet( ::nActiveSheet, LEN( ::aWorkSheetNames ) ))
 	NEXT I
 	// bez DirChange(): zip radi sa apsolutnim putanjama, pa greska usred snimanja
 	// ne ostavlja program u temp folderu (relativne putanje do DBF-ova)
@@ -857,7 +872,7 @@ DATA aCond PROTECTED              // conditional formats: { cSqref, cRule (prior
 DATA aFilter PROTECTED            // AutoFilter: { nRow1, nCol1, nRow2, nCol2 } (0 = to the last), NIL = none
 DATA aFilterCols PROTECTED        // the criteria of AutoFilter(): a hash for each filtered column
 METHOD New(cName)
-METHOD WriteWorksheet(n, cPath)
+METHOD WriteWorksheet(n, cPath, lActive)
 METHOD Cell(uAddr, xValue, nStyle)
 METHOD Formula(uAddr, cFormula, nStyle)
 METHOD WriteCell(uAddr, xValue, nStyle)
@@ -1522,7 +1537,7 @@ IF !HB_ISNIL(nStyle) .AND. HB_ISNUMERIC(nStyle)
 ENDIF
 Return ::aData[nRow,nCol]
 
-METHOD WriteWorksheet(n, cPath) CLASS WorkSheet
+METHOD WriteWorksheet(n, cPath, lActive) CLASS WorkSheet
 LOCAL i, j, c, x, handle, cS, cSA, cLastStyle, cRowAttr, cCells, nIdx, aRow, aSty, aDet, nRows
 LOCAL hW, aK, nFrom, nTo, nW, a, aFlt
 LOCAL nl := chr(10)
@@ -1533,6 +1548,10 @@ FWrite( handle, '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheet
 FWrite( handle, '<sheetPr'+IIF( Empty( aFlt[2] ), '', ' filterMode="1"' )+'><pageSetUpPr fitToPage="'+iif(::fitToPage,"1","0")+'"/></sheetPr>'+nl )
 // ColumnIndexToColumnLetter: ranije CHR() pa je kolona posle Z davala "["
 FWrite( handle, '<dimension ref="A1'+IIF( ::nMaxRow > 0 .AND. ::nMaxCol > 0, ':'+ColumnIndexToColumnLetter(::nMaxCol)+HB_NTOS(::nMaxRow), '' )+'"/>'+nl )
+IF HB_ISLOGICAL( lActive ) .AND. lActive
+   // oznacen jezicak aktivnog sheet-a (WorkBook:nActiveSheet)
+   FWrite( handle, '<sheetViews><sheetView tabSelected="1" workbookViewId="0"/></sheetViews>'+nl )
+ENDIF
 FWrite( handle, '<sheetFormatPr defaultRowHeight="15"/>'+nl )
 // Sirine kolona: Excel trazi <col> rastuce i bez preklapanja, a ColumnsWidth() moze
 // da se zove bilo kojim redom i za opsege koji se preklapaju (vazi poslednji poziv)

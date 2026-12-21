@@ -282,6 +282,7 @@ and a name is cut to 31 characters.
 oData    := oExcel:WorkSheet( "Data" )
 oSummary := oExcel:WorkSheet( "Summary" )
 oSummary:Formula( "A1", "SUM(Data!B2:B100)" )
+oExcel:nActiveSheet := 2               // Excel opens the file on "Summary" (default 1)
 ```
 
 ### Pictures
@@ -358,6 +359,7 @@ ENDIF
 
 ? hb_ValToExp( oExcel:SheetNames() )      // {"Sheet1", "Prices"}
 oSheet := oExcel:GetSheet( 1 )            // by position, or by name: GetSheet( "Prices" )
+oSheet := oExcel:GetSheet( oExcel:nActiveSheet )   // the sheet Excel had open when the file was saved
 
 ? oSheet:Cell( "A1" )                     // number, text, logical, Date or DateTime; NIL if empty
 ? oSheet:Cell( { 3, 4 } )
